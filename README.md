@@ -2,6 +2,10 @@
 
 A small Windows privacy utility by **N3moStudio**, written in Rust. Blur a rectangle, cover every monitor or bring up a solid curtain instantly. Home keeps all five shortcuts visible.
 
+**Download for Windows 11** · [x64 for Intel and AMD](https://github.com/N3moStudio/Drape/releases/download/v0.2.0/Drape-0.2.0-windows-x64.exe) · [ARM64 for Windows on Arm](https://github.com/N3moStudio/Drape/releases/download/v0.2.0/Drape-0.2.0-windows-arm64.exe) · [SHA-256 checksums](https://github.com/N3moStudio/Drape/releases/download/v0.2.0/SHA256SUMS.txt)
+
+Open the executable to start. Both builds are portable and unsigned.
+
 ![Drape Home in the dark Minimal layout](docs/split.png)
 
 ## Cover part of your screen
