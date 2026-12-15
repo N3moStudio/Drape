@@ -1,0 +1,7 @@
+/target
+/dist
+*.pdb
+*.exe
+*.zip
+*.bmp
+*.tmp
