@@ -1,5 +1,6 @@
+pub use crate::typography::Text;
 use crate::wide;
-use std::{collections::HashMap, ptr::null_mut};
+use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::{
     Gdi::{self as g, HDC},
     GdiPlus::*,
@@ -14,13 +15,14 @@ impl Graphics {
                 GdiplusVersion: 1,
                 ..Default::default()
             };
-            (GdiplusStartup(&mut token, &start, null_mut()) == 0).then_some(Self(token))
+            (GdiplusStartup(&mut token, &start, null_mut()) == 0).then(|| Self(token))
         }
     }
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
         unsafe {
+            crate::typography::release();
             GdiplusShutdown(self.0);
         }
     }
@@ -107,15 +109,11 @@ impl Drop for Buffer {
     }
 }
 
-pub const NORMAL: i32 = 0;
-pub const BOLD: i32 = 1;
-pub const ICON: i32 = 2;
 pub const LEFT: i32 = 0;
 pub const CENTER: i32 = 1;
 pub const RIGHT: i32 = 2;
 pub struct Canvas {
     graphics: *mut GpGraphics,
-    fonts: HashMap<(i32, i32), *mut GpFont>,
     format: *mut GpStringFormat,
 }
 
@@ -125,17 +123,13 @@ impl Canvas {
             let mut graphics = null_mut();
             GdipCreateFromHDC(dc, &mut graphics);
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipSetTextRenderingHint(graphics, TextRenderingHintClearTypeGridFit);
+            GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAlias);
             GdipScaleWorldTransform(graphics, scale, scale, MatrixOrderPrepend);
             let mut format = null_mut();
             GdipCreateStringFormat(StringFormatFlagsNoWrap, 0, &mut format);
             GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
             GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
-            Self {
-                graphics,
-                fonts: HashMap::new(),
-                format,
-            }
+            Self { graphics, format }
         }
     }
     pub fn offset(&mut self, x: i32, y: i32) {
@@ -150,34 +144,57 @@ impl Canvas {
         }
         b.cast()
     }
-    pub fn text(&mut self, r: R, s: &str, size: i32, weight: i32, color: u32, align: i32) {
+    pub fn text(&mut self, r: R, s: &str, role: Text, color: u32, align: i32) {
         unsafe {
-            let font = *self.fonts.entry((size, weight)).or_insert_with(|| {
-                let mut family = null_mut();
-                let mut font = null_mut();
-                let face = match weight {
-                    ICON => "Segoe MDL2 Assets",
-                    BOLD => "Segoe UI Semibold",
-                    _ => "Segoe UI",
-                };
-                if GdipCreateFontFamilyFromName(wide(face).as_ptr(), null_mut(), &mut family) != 0 {
-                    GdipGetGenericFontFamilySansSerif(&mut family);
-                }
-                GdipCreateFont(family, size as f32, FontStyleRegular, UnitPixel, &mut font);
-                GdipDeleteFontFamily(family);
-                font
-            });
+            let font = crate::typography::font(role);
+            if font.is_null() {
+                return;
+            }
+            let text = wide(s);
             let rect = RectF {
                 X: r.0 as f32,
                 Y: r.1 as f32,
                 Width: r.2 as f32,
                 Height: r.3 as f32,
             };
+            #[cfg(test)]
+            if !role.is_icon() {
+                let layout = RectF {
+                    X: 0.,
+                    Y: 0.,
+                    Width: 4096.,
+                    Height: 512.,
+                };
+                let mut ink = RectF::default();
+                GdipSetStringFormatAlign(self.format, LEFT);
+                assert_eq!(
+                    GdipMeasureString(
+                        self.graphics,
+                        text.as_ptr(),
+                        -1,
+                        font,
+                        &layout,
+                        self.format,
+                        &mut ink,
+                        null_mut(),
+                        null_mut()
+                    ),
+                    0
+                );
+                assert!(
+                    ink.Width <= rect.Width + 0.5 && ink.Height <= rect.Height + 0.5,
+                    "{role:?} {s:?} needs {:.1} x {:.1}, available {} x {}",
+                    ink.Width,
+                    ink.Height,
+                    r.2,
+                    r.3
+                );
+            }
             let brush = Self::brush(color);
             GdipSetStringFormatAlign(self.format, align);
             GdipDrawString(
                 self.graphics,
-                wide(s).as_ptr(),
+                text.as_ptr(),
                 -1,
                 font,
                 &rect,
@@ -230,6 +247,23 @@ impl Canvas {
             GdipDeletePen(pen);
         }
     }
+    pub fn polygon(&self, x: i32, y: i32, points: &[(i32, i32)], color: u32) {
+        let points = points
+            .iter()
+            .map(|&(a, b)| Point { X: x + a, Y: y + b })
+            .collect::<Vec<_>>();
+        unsafe {
+            let brush = Self::brush(color);
+            GdipFillPolygonI(
+                self.graphics,
+                brush,
+                points.as_ptr(),
+                points.len() as i32,
+                FillModeWinding,
+            );
+            GdipDeleteBrush(brush);
+        }
+    }
     pub fn image(&self, r: R, pixels: &[u32], width: i32) {
         unsafe {
             let path = Self::path(r, 8);
@@ -276,9 +310,6 @@ impl Canvas {
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
-            for font in self.fonts.values() {
-                GdipDeleteFont(*font);
-            }
             GdipDeleteStringFormat(self.format);
             GdipDeleteGraphics(self.graphics);
         }

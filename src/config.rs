@@ -58,6 +58,7 @@ pub struct Options {
     pub block_clicks: bool,
     pub guard_tabs: bool,
     pub verify_exit: bool,
+    pub exit_configured: bool,
     pub to_tray: bool,
     pub hint: bool,
     pub history: bool,
@@ -82,6 +83,7 @@ impl Default for Options {
             block_clicks: true,
             guard_tabs: false,
             verify_exit: false,
+            exit_configured: false,
             to_tray: true,
             hint: true,
             history: true,
@@ -134,6 +136,16 @@ impl Options {
             o.custom_keys = [false; 5];
         }
         Some(o)
+    }
+    /// 0.2 wrote "off" even without an explicit user choice.
+    /// Keep protection once enabled, and remember explicit choices from 0.3 on.
+    pub fn initialize_protection(&mut self, available: impl FnOnce() -> bool) -> bool {
+        if self.exit_configured || self.verify_exit || !available() {
+            return false;
+        }
+        self.verify_exit = true;
+        self.exit_configured = true;
+        true
     }
     /// Resolve defaults in two passes so an alternate cannot take a saved key.
     /// Keep successful fallbacks stable across restarts. Never change a user edit.
@@ -189,6 +201,21 @@ mod tests {
         assert_eq!(Options::parse(&serde_json::to_vec(&o).unwrap()), Some(o));
         let v = Options::parse(br#"{"theme":3,"layout":0}"#).unwrap();
         assert_eq!((v.theme, v.layout), (3, 0));
+    }
+    #[test]
+    fn exit_protection_migration() {
+        let mut o = Options::parse(br#"{"verify_exit":false,"to_tray":false}"#).unwrap();
+        assert!(!o.initialize_protection(|| false));
+        assert!(!o.verify_exit);
+        assert!(o.initialize_protection(|| true));
+        assert!(o.verify_exit && !o.to_tray);
+        o.verify_exit = false;
+        let mut saved = Options::parse(&serde_json::to_vec(&o).unwrap()).unwrap();
+        assert!(!saved.initialize_protection(|| panic!("Don't re-enable an opt-out")));
+        assert!(!saved.verify_exit);
+        let mut previous = Options::parse(br#"{"verify_exit":true}"#).unwrap();
+        assert!(!previous.initialize_protection(|| false));
+        assert!(previous.verify_exit);
     }
     #[test]
     fn settings_roundtrip() {

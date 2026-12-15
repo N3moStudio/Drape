@@ -10,6 +10,7 @@ mod overlay;
 mod platform;
 #[cfg(test)]
 mod previews;
+mod typography;
 mod ui;
 
 use std::{
@@ -90,6 +91,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: usize, l: isize) -> is
     // Win32 can synchronously re-enter a window procedure (e.g. ShowWindow).
     // Leave nested non-client messages to the default implementation.
     let result = APP.with(|slot| slot.try_borrow_mut().ok()?.as_mut()?.message(msg, w, l));
+    // A modal Win32 menu can run a nested message loop while App is borrowed.
+    // Never let a nested close fall through to DefWindowProc's DestroyWindow.
+    if msg == WM_CLOSE && result.is_none() {
+        return 0;
+    }
     result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l))
 }
 

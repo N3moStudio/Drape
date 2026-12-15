@@ -1,7 +1,7 @@
 use crate::{
     blur,
     config::Options,
-    draw::{Buffer, Canvas, BOLD, CENTER, R},
+    draw::{Buffer, Canvas, Text, CENTER, R},
     wide,
 };
 use std::{
@@ -250,9 +250,8 @@ unsafe extern "system" fn pick(hwnd: HWND, msg: u32, w: usize, l: isize) -> isiz
                     c.round(r, 14, 0xffffff);
                     c.text(
                         r,
-                        "Drag to cover an area     ·     Esc to cancel",
-                        16,
-                        BOLD,
+                        "Drag to cover an area    ·    Esc to cancel",
+                        Text::Action,
                         INK,
                         CENTER,
                     );
@@ -340,13 +339,13 @@ impl Surface {
             let scale = GetDpiForWindow(hwnd) as f32 / 96.;
             let mut c = Canvas::new(dc, scale);
             let rect = R(
-                (w as f32 / scale) as i32 / 2 - 157,
+                (w as f32 / scale) as i32 / 2 - 182,
                 (h as f32 / scale) as i32 - 85,
-                314,
+                364,
                 42,
             );
             c.round(rect, 20, INK);
-            c.text(rect, hint, 15, BOLD, 0xffffff, CENTER);
+            c.text(rect, hint, Text::Label, 0xffffff, CENTER);
         }
     }
 }
@@ -363,7 +362,10 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: usize, l: isize) -> isi
         WM_KEYDOWN if w == VK_ESCAPE as usize => {
             PostMessageW(OWNER.get(), RESTORE, 0, 0);
         }
-        WM_LBUTTONDBLCLK | WM_CLOSE => {
+        WM_CLOSE => {
+            PostMessageW(OWNER.get(), WM_CLOSE, 0, 0);
+        }
+        WM_LBUTTONDBLCLK => {
             if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0 {
                 PostMessageW(OWNER.get(), RESTORE, 0, 0);
             }
@@ -475,6 +477,9 @@ pub struct Covers {
     timer: bool,
 }
 impl Covers {
+    pub fn active_window(&self) -> Option<HWND> {
+        self.screens.iter().find(|l| !l.out).map(|l| l.hwnd)
+    }
     pub fn full(&self) -> bool {
         self.screens.iter().any(|l| !l.out)
     }

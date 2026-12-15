@@ -5,7 +5,9 @@ use std::{
 };
 use windows::{
     core::{factory, HSTRING},
-    Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier},
+    Security::Credentials::UI::{
+        UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
+    },
     Win32::System::WinRT::{
         IUserConsentVerifierInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
     },
@@ -164,37 +166,106 @@ impl Drop for TaskFilter {
     }
 }
 
-// The Windows prompt owns authentication. No PIN or biometric data enters Drape.
-pub fn verify(hwnd: HWND, quit: bool) -> mpsc::Receiver<bool> {
-    let (tx, rx) = mpsc::channel();
-    let address = hwnd as usize;
-    std::thread::spawn(move || unsafe {
-        let ok = if RoInitialize(RO_INIT_MULTITHREADED).is_ok() {
-            let result = prompt(address, quit);
-            RoUninitialize();
-            matches!(result, Ok(UserConsentVerificationResult::Verified))
-        } else {
-            false
-        };
-        let _ = tx.send(ok);
-        PostMessageW(address as HWND, AUTH, 0, 0);
-    });
-    rx
+// Keep the UI thread's COM apartment unchanged.
+fn on_mta<T>(f: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED)?;
+    }
+    let result = f();
+    unsafe {
+        RoUninitialize();
+    }
+    result
 }
-unsafe fn prompt(
-    address: usize,
-    quit: bool,
-) -> windows::core::Result<UserConsentVerificationResult> {
-    let verifier: IUserConsentVerifierInterop = factory::<UserConsentVerifier, _>()?;
-    let reason = if quit {
-        "Quit Drape"
-    } else {
-        "Change Drape exit protection"
-    };
-    let task: IAsyncOperation<UserConsentVerificationResult> = verifier
-        .RequestVerificationForWindowAsync(
-            windows::Win32::Foundation::HWND(address as *mut _),
-            &HSTRING::from(reason),
-        )?;
-    task.get()
+pub fn hello_available() -> bool {
+    std::thread::Builder::new()
+        .name("hello-check".into())
+        .spawn(|| {
+            matches!(
+                on_mta(|| UserConsentVerifier::CheckAvailabilityAsync()?.get()),
+                Ok(UserConsentVerifierAvailability::Available)
+            )
+        })
+        .ok()
+        .and_then(|job| job.join().ok())
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verification {
+    Approved,
+    Cancelled,
+    Unavailable,
+}
+fn outcome(result: windows::core::Result<UserConsentVerificationResult>) -> Verification {
+    match result {
+        Ok(UserConsentVerificationResult::Verified) => Verification::Approved,
+        Ok(UserConsentVerificationResult::Canceled) => Verification::Cancelled,
+        _ => Verification::Unavailable,
+    }
+}
+// Windows owns the dialog. The posted message is only a wakeup.
+// Verification results travel over a private channel.
+pub fn verify(
+    hwnd: HWND,
+    owner: HWND,
+    reason: &'static str,
+) -> std::io::Result<mpsc::Receiver<Verification>> {
+    let (tx, rx) = mpsc::channel();
+    let (address, owner) = (hwnd as usize, owner as usize);
+    std::thread::Builder::new()
+        .name("windows-hello".into())
+        .spawn(move || {
+            let result = on_mta(|| unsafe {
+                let verifier: IUserConsentVerifierInterop = factory::<UserConsentVerifier, _>()?;
+                let task: IAsyncOperation<UserConsentVerificationResult> = verifier
+                    .RequestVerificationForWindowAsync(
+                        windows::Win32::Foundation::HWND(owner as *mut _),
+                        &HSTRING::from(reason),
+                    )?;
+                task.get()
+            });
+            let _ = tx.send(outcome(result));
+            unsafe {
+                PostMessageW(address as HWND, AUTH, 0, 0);
+            }
+        })?;
+    Ok(rx)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_windows_success_approves() {
+        use UserConsentVerificationResult as R;
+        assert_eq!(outcome(Ok(R::Verified)), Verification::Approved);
+        assert_eq!(outcome(Ok(R::Canceled)), Verification::Cancelled);
+        for r in [
+            R::NotConfiguredForUser,
+            R::DisabledByPolicy,
+            R::DeviceBusy,
+            R::DeviceNotPresent,
+            R::RetriesExhausted,
+            R(-1),
+        ] {
+            assert_eq!(outcome(Ok(r)), Verification::Unavailable);
+        }
+        assert_eq!(
+            outcome(Err(windows::core::Error::from_hresult(
+                windows::core::HRESULT(0x80004005u32 as i32)
+            ))),
+            Verification::Unavailable
+        );
+    }
+    #[test]
+    #[ignore = "Checks local Windows Hello availability, without prompting"]
+    fn hello_interop() {
+        let ready = hello_available();
+        println!("Windows Hello available = {ready}");
+        on_mta(|| {
+            let _: IUserConsentVerifierInterop = factory::<UserConsentVerifier, _>()?;
+            Ok(())
+        })
+        .unwrap();
+    }
 }

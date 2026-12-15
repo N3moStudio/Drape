@@ -5,10 +5,11 @@ use windows_sys::Win32::{
     UI::{Accessibility::*, WindowsAndMessaging::*},
 };
 
-pub const WIDTH: i32 = 996;
-pub const MIN_WIDTH: i32 = 810;
+pub const WIDTH: i32 = 652;
+pub const MIN_WIDTH: i32 = 592;
 pub const HEIGHT: i32 = 606;
-const X: i32 = 224;
+const X: i32 = 24;
+pub const SETTINGS: usize = 9;
 const NAV: [(&str, &str); 9] = [
     ("Home", "\u{e80f}"),
     ("Privacy screens", "\u{e7f4}"),
@@ -27,7 +28,6 @@ pub const PANIC: usize = 3;
 pub const SWITCH: usize = 4;
 const KEYS: [usize; 5] = [SELECT, ALL, UNDO, PANIC, SWITCH];
 const GLYPHS: [&str; 5] = ["\u{e7f4}", "\u{e7a8}", "\u{e7a7}", "\u{e72e}", "\u{e8ab}"];
-const STRENGTHS: [&str; 3] = ["Soft", "Frosted", "Heavy"];
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -111,16 +111,16 @@ fn palette(index: usize, hc: bool) -> Palette {
     }
     if index == 5 {
         return Palette {
-            paper: 0x16181c,
-            rail: 0x121418,
+            paper: 0x111216,
+            rail: 0x1b1d23,
             ink: 0xedf0f4,
-            muted: 0xa0a8b7,
-            line: 0x30343b,
-            accent: 0xa5c7ff,
-            tint: 0x252f40,
-            button: 0xa5c7ff,
+            muted: 0xabb2c1,
+            line: 0x292c34,
+            accent: 0xaebeff,
+            tint: 0x232939,
+            button: 0xaebeff,
             on_button: 0x14253c,
-            key: 0x26292f,
+            key: 0x212329,
             key_text: 0xd3dcf0,
         };
     }
@@ -153,6 +153,7 @@ pub struct Ui {
     pub events: VecDeque<(String, String)>,
     pub note: String,
     pub contrast: bool,
+    banner: Option<(bool, Vec<u32>)>,
     sample: Option<(usize, usize, bool, Vec<u32>)>,
 }
 
@@ -182,6 +183,7 @@ impl Ui {
     }
     pub fn release_preview(&mut self) {
         self.sample = None;
+        self.banner = None;
     }
     pub fn paint(&mut self, c: &mut Canvas, options: &Options, width: i32) {
         self.hits.clear();
@@ -190,7 +192,7 @@ impl Ui {
             ui: self,
             c,
             o: options,
-            w: width - X - 28,
+            w: width - X - X,
         };
         view.show();
     }
@@ -204,13 +206,13 @@ struct View<'a> {
 }
 impl View<'_> {
     fn label(&mut self, r: R, text: &str) {
-        self.c.text(r, text, 15, BOLD, self.p.ink, LEFT);
+        self.c.text(r, text, Text::Label, self.p.ink, LEFT);
     }
     fn sub(&mut self, r: R, text: &str) {
-        self.c.text(r, text, 14, NORMAL, self.p.muted, LEFT);
+        self.c.text(r, text, Text::Body, self.p.muted, LEFT);
     }
     fn glyph(&mut self, r: R, text: &str, col: u32) {
-        self.c.text(r, text, 17, ICON, col, CENTER);
+        self.c.text(r, text, Text::Icon, col, CENTER);
     }
     fn line(&self, y: i32) {
         self.c.fill(R(X, y, self.w, 1), self.p.line);
@@ -234,7 +236,6 @@ impl View<'_> {
             _ => true,
         };
         let name = match act {
-            Action::Bind(i) => format!("Change {} shortcut, {title}", SHORTCUTS[i]),
             Action::Scene(_)
             | Action::Level(_)
             | Action::Theme(_)
@@ -269,11 +270,11 @@ impl View<'_> {
         if self.ui.contrast {
             self.c.outline(r, 6, self.p.line, 1.);
         }
-        self.c.text(r, title, 14, BOLD, fg, CENTER);
+        self.c.text(r, title, Text::Control, fg, CENTER);
     }
     fn row(&mut self, y: i32, title: &str, desc: &str) {
         self.label(R(X, y, self.w - 164, 25), title);
-        self.sub(R(X, y + 27, self.w - 154, 22), desc);
+        self.sub(R(X, y + 27, self.w - 154, 24), desc);
     }
     fn toggle(&mut self, y: i32, title: &str, desc: &str, on: bool, act: Action) {
         let state = if on { "On" } else { "Off" };
@@ -298,8 +299,7 @@ impl View<'_> {
         self.c.text(
             R(x - 45, y - 1, 36, 24),
             if on { "On" } else { "Off" },
-            13,
-            NORMAL,
+            Text::Body,
             p.muted,
             RIGHT,
         );
@@ -347,77 +347,207 @@ impl View<'_> {
                 .fill(R(x + cx, y + cy + (12 * sy).min(0), 2, 14), 0xffffff);
         }
     }
+    fn cap_width(key: &str) -> i32 {
+        match key {
+            "Shift" => 53,
+            "Ctrl" => 45,
+            "Alt" => 37,
+            _ => 28,
+        }
+    }
+    fn keycaps(&mut self, end: i32, cy: i32, id: usize, banner: bool, enabled: bool) {
+        let p = self.p;
+        let (bg, ink, edge) = if banner && !self.ui.contrast {
+            (0x323752, 0xf2f4ff, 0x515875)
+        } else {
+            (
+                p.key,
+                if enabled { p.key_text } else { p.muted },
+                if self.ui.contrast {
+                    p.line
+                } else {
+                    blend(p.key, p.muted, 0.16)
+                },
+            )
+        };
+        let label = self.o.keys[id].label();
+        let mut right = end;
+        for part in label.split(" + ").collect::<Vec<_>>().into_iter().rev() {
+            let w = Self::cap_width(part);
+            let cap = R(right - w, cy - 13, w, 26);
+            self.c.round(cap, 5, bg);
+            self.c.outline(cap, 5, edge, 1.);
+            self.c.text(cap, part, Text::Key, ink, CENTER);
+            right -= w + 5;
+        }
+        if self.ui.failed[id] {
+            self.c.text(
+                R(right - 50, cy - 13, 48, 26),
+                "Busy",
+                Text::Control,
+                ink,
+                RIGHT,
+            );
+        }
+    }
     fn quick(&mut self, r: R, id: usize, title: &str) {
         let p = self.p;
-        let text = self.shortcut(id);
         let enabled = id != UNDO || self.ui.areas > 0;
-        let hover = self.target(r, Action::Run(id), format!("{title}, {text}"), enabled);
+        let hover = self.target(
+            r,
+            Action::Run(id),
+            format!("{title}, {}", self.shortcut(id)),
+            enabled,
+        );
         if hover {
-            self.c.round(r, 6, blend(p.paper, p.tint, 0.74));
+            self.c.round(r, 8, p.tint);
         }
         let R(x, y, w, h) = r;
-        let kw = if self.ui.failed[id] {
-            180
-        } else if self.o.keys[id].mods.count_ones() > 2 {
-            143
-        } else {
-            108
-        };
-        let key = R(x + w - kw - 6, y + (h - 26) / 2, kw, 26);
-        let fg = if enabled { p.ink } else { p.muted };
         self.glyph(
-            R(x + 2, y, 30, h),
+            R(x + 7, y, 31, h),
             GLYPHS[id],
-            if id == SELECT { p.accent } else { p.muted },
+            if enabled { p.key_text } else { p.muted },
         );
         self.c.text(
-            R(x + 38, y, key.0 - x - 41, h),
+            R(x + 48, y, w - 298, h),
             title,
-            14,
-            if id == SELECT { BOLD } else { NORMAL },
-            fg,
+            Text::Action,
+            if enabled { p.ink } else { p.muted },
             LEFT,
         );
-        self.c.round(key, 5, if enabled { p.key } else { p.paper });
-        self.c.outline(
-            key,
-            5,
-            if self.ui.contrast {
-                p.line
-            } else {
-                blend(p.key, p.muted, 0.24)
-            },
-            1.,
-        );
+        self.keycaps(x + w - 11, y + h / 2, id, false, enabled);
+    }
+    fn top_action(&mut self, r: R, glyph: &str, title: &str, a: Action) {
+        let p = self.p;
+        let hover = self.target(r, a, title.into(), true);
+        if hover {
+            self.c.round(r, 7, p.tint);
+        }
+        let R(x, y, w, h) = r;
+        self.glyph(R(x + 3, y, 27, h), glyph, p.key_text);
         self.c.text(
-            key,
-            &text,
-            13,
-            BOLD,
-            if enabled { p.key_text } else { p.muted },
-            CENTER,
+            R(x + 33, y, w - 33, h),
+            title,
+            Text::Control,
+            p.key_text,
+            LEFT,
+        );
+    }
+    fn banner(&mut self, title: &str) {
+        let p = self.p;
+        let w = self.w;
+        let r = R(X, 78, w, 149);
+        let hover = self.target(
+            r,
+            Action::Run(SELECT),
+            format!("{title}, {}", self.shortcut(SELECT)),
+            true,
+        );
+        let (ink, sub) = if self.ui.contrast {
+            self.c.round(r, 8, p.paper);
+            self.c.outline(r, 8, p.ink, 1.);
+            (p.ink, p.muted)
+        } else {
+            if self.o.layout == 1 {
+                // A panorama is an alternative to the illustrated fabric.
+                self.preview(r, usize::from(self.o.solid_areas));
+                self.c.round(R(X + 8, 86, 270, 133), 7, 0x191d35);
+            } else {
+                if self
+                    .ui
+                    .banner
+                    .as_ref()
+                    .is_none_or(|(solid, _)| *solid != self.o.solid_areas)
+                {
+                    self.ui.banner =
+                        Some((self.o.solid_areas, landscape::drape(self.o.solid_areas)));
+                }
+                let img = &self.ui.banner.as_ref().unwrap().1;
+                self.c.image(r, img, landscape::BANNER as i32);
+                let (l, t, right, b) = (X + 537 * w / 896, 109, X + 789 * w / 896, 196);
+                self.c.outline(R(l, t, right - l, b - t), 1, 0xced9ff, 1.);
+                for (x, y) in [(l, t), (right, t), (l, b), (right, b)] {
+                    self.c.round(R(x - 3, y - 3, 6, 6), 2, 0xffffff);
+                }
+                self.c.polygon(
+                    right - 6,
+                    b - 8,
+                    &[(-2, -3), (19, 11), (9, 12), (4, 22)],
+                    0x292c47,
+                );
+                self.c.polygon(
+                    right - 6,
+                    b - 8,
+                    &[(0, 0), (15, 10), (8, 11), (5, 18)],
+                    0xffffff,
+                );
+            }
+            (0xffffff, 0xd2daf2)
+        };
+        if hover {
+            self.c.outline(r.inset(1), 8, ink, 1.);
+        }
+        self.c
+            .text(R(X + 21, 91, 267, 42), title, Text::Hero, ink, LEFT);
+        self.c.text(
+            R(X + 23, 132, 264, 24),
+            "Drag to hide part of your screen.",
+            Text::Body,
+            sub,
+            LEFT,
+        );
+        let width = self.o.keys[SELECT]
+            .label()
+            .split(" + ")
+            .map(|s| Self::cap_width(s) + 5)
+            .sum::<i32>()
+            - 5;
+        self.keycaps(
+            X + 25 + width + if self.ui.failed[SELECT] { 54 } else { 0 },
+            186,
+            SELECT,
+            true,
+            true,
         );
     }
     fn home(&mut self) {
-        let w = self.w;
         let p = self.p;
-        let split = self.o.layout == 2 && w >= 670;
-        let panel = if split { (w * 57 / 100).max(393) } else { w };
-        let preview = if split {
-            Some(R(X + panel + 32, 106, w - panel - 32, 281))
-        } else if self.o.layout != 0 {
-            Some(R(X, 342, w, 96))
-        } else {
-            None
+        let w = self.w;
+        for (i, color) in [
+            p.accent,
+            blend(p.accent, p.paper, 0.22),
+            blend(p.accent, p.paper, 0.44),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.c.polygon(
+                X + 2 + i as i32 * 8,
+                27,
+                &[(0, 4), (7, 0), (7, 21), (0, 25)],
+                color,
+            );
+        }
+        self.c
+            .text(R(X + 35, 17, 93, 43), "Drape", Text::Title, p.ink, LEFT);
+        let status = match self.ui.areas {
+            0 => "Screen visible".into(),
+            1 => "1 area covered".into(),
+            n => format!("{n} areas covered"),
         };
-        let h = if split || preview.is_none() { 56 } else { 46 };
+        self.c.fill(R(X + 126, 30, 1, 19), p.line);
         self.c.text(
-            R(X - 2, 71, panel, 34),
-            "Quick actions",
-            20,
-            BOLD,
-            p.ink,
+            R(X + 140, 22, w - 261, 35),
+            &status,
+            Text::Body,
+            p.muted,
             LEFT,
+        );
+        self.top_action(
+            R(X + w - 108, 21, 108, 37),
+            "\u{e713}",
+            "Settings",
+            Action::Page(SETTINGS),
         );
         let names = [
             match self.o.scene {
@@ -434,174 +564,167 @@ impl View<'_> {
             "Panic cover",
             "Switch screen style",
         ];
-        for (j, id) in KEYS.iter().enumerate() {
-            let y = 108 + j as i32 * h;
-            self.quick(R(X, y, panel, h - 4), *id, names[*id]);
-            if j < 4 {
-                self.c.fill(R(X + 5, y + h - 2, panel - 12, 1), p.line);
-            }
-        }
-        if let Some(r) = preview {
-            self.preview(r, usize::from(self.o.solid_areas));
-            if split {
-                self.c
-                    .text(R(r.0, 74, r.2, 28), "Area preview", 14, BOLD, p.muted, LEFT);
-                self.c.text(
-                    R(r.0, 74, r.2, 28),
-                    if self.o.solid_areas {
-                        "Solid"
-                    } else {
-                        STRENGTHS[self.o.strength]
-                    },
-                    13,
-                    NORMAL,
-                    p.muted,
-                    RIGHT,
-                );
-            } else {
-                self.c.round(R(r.0 + 12, r.1 + 12, 110, 25), 5, 0x1b2535);
-                self.c.text(
-                    R(r.0 + 12, r.1 + 12, 110, 25),
-                    "Area preview",
-                    13,
-                    BOLD,
-                    0xffffff,
-                    CENTER,
-                );
-            }
-        }
-        if split || preview.is_none() {
-            let tip = if self.ui.areas == 0 {
-                "Drag a rectangle to cover it. Esc cancels the selection."
-            } else {
-                "Areas stay in place until you remove them."
-            };
-            self.sub(R(X, 402, w, 26), tip);
-        }
-        self.line(454);
-        let delay = MINUTES[self.o.delay];
-        self.toggle(
-            474,
-            "AutoVeil",
-            &format!("Cover all screens after {delay} min of inactivity."),
-            self.o.auto,
-            Action::Auto,
-        );
-        self.line(544);
-        if self.ui.note.is_empty() && !self.ui.failed.contains(&true) {
-            self.c.text(
-                R(X, 554, w, 34),
-                &format!("Screen style   ·   {}", MODES[self.o.scene]),
-                13,
-                NORMAL,
-                p.muted,
-                LEFT,
-            );
-        }
-        self.button(
-            R(X + w - 152, 554, 152, 34),
-            "Edit shortcuts",
-            Action::EditKeys,
-            false,
-        );
-    }
-    fn show(&mut self) {
-        let w = self.w;
-        let p = self.p;
-        self.c.fill(R(0, 0, X + w + 29, HEIGHT + 1), p.paper);
-        self.c.fill(R(0, 0, 196, HEIGHT + 1), p.rail);
-        self.c.fill(R(195, 0, 1, HEIGHT + 1), p.line);
-        for j in 0..3 {
-            self.c.round(
-                R(24 + j * 8, 19 + j * 2, 6, 24 - j * 4),
-                3,
-                blend(p.accent, p.rail, j as f32 * 0.16),
-            );
-        }
-        self.c
-            .text(R(54, 10, 125, 40), "Drape", 21, BOLD, p.ink, LEFT);
-        for (i, (name, glyph)) in NAV.iter().enumerate() {
-            let y = 73 + i as i32 * 45 + if i >= 4 { 18 } else { 0 };
-            let r = R(12, y, 171, 40);
-            let current = i == self.ui.page;
-            let hover = self.target(
-                r,
-                Action::Page(i),
-                if current {
-                    format!("{name}, current page")
-                } else {
-                    name.to_string()
-                },
-                true,
-            );
-            if current || hover {
-                self.c.round(
-                    r,
-                    6,
-                    if current {
-                        p.tint
-                    } else {
-                        blend(p.rail, p.tint, 0.55)
-                    },
-                );
-                if current {
-                    self.c.round(R(12, y + 11, 3, 18), 2, p.accent);
+        if self.o.layout == 0 {
+            self.line(76);
+            for (i, id) in KEYS.into_iter().enumerate() {
+                let y = 85 + i as i32 * 77;
+                self.quick(R(X, y, w, 71), id, names[id]);
+                if i < 4 {
+                    self.c.fill(R(X + 48, y + 74, w - 60, 1), p.line);
                 }
             }
-            self.glyph(
-                R(19, y, 30, 40),
-                glyph,
-                if current { p.accent } else { p.muted },
-            );
-            self.c.text(
-                R(55, y, 127, 40),
-                name,
-                14,
-                if current { BOLD } else { NORMAL },
-                if current { p.accent } else { p.ink },
-                LEFT,
-            );
+        } else {
+            self.banner(names[SELECT]);
+            for (i, id) in [ALL, UNDO, PANIC, SWITCH].into_iter().enumerate() {
+                let y = 239 + i as i32 * 57;
+                self.quick(R(X, y, w, 55), id, names[id]);
+                if i < 3 {
+                    self.c.fill(R(X + 48, y + 56, w - 59, 1), p.line);
+                }
+            }
         }
-        self.c.fill(R(23, 259, 148, 1), p.line);
-        self.c
-            .text(R(21, 548, 156, 21), "N3moStudio", 13, BOLD, p.muted, LEFT);
-        self.c.text(
-            R(21, 569, 156, 20),
-            concat!("Drape  ", env!("CARGO_PKG_VERSION")),
-            12,
-            NORMAL,
-            p.muted,
-            LEFT,
+        let r = R(X, 477, w, 62);
+        let delay = MINUTES[self.o.delay];
+        let active = if self.o.auto { "on" } else { "off" };
+        let hover = self.target(
+            r,
+            Action::Auto,
+            format!("AutoVeil {active} after {delay} minutes of inactivity"),
+            true,
         );
+        self.c.round(r, 9, if hover { p.tint } else { p.rail });
+        self.glyph(R(X + 7, 477, 31, 62), NAV[4].1, p.accent);
         self.c.text(
-            R(X - 2, 9, 340, 42),
-            NAV[self.ui.page].0,
-            21,
-            BOLD,
+            R(X + 48, 484, w - 175, 23),
+            "AutoVeil",
+            Text::Label,
             p.ink,
             LEFT,
         );
-        let status = match self.ui.areas {
-            0 => "Screen visible".to_string(),
-            1 => "1 area covered".to_string(),
-            n => format!("{n} areas covered"),
-        };
         self.c.text(
-            R(X + w - 243, 13, 244, 34),
-            &status,
-            13,
-            NORMAL,
+            R(X + 48, 505, w - 170, 23),
+            &format!("Cover all screens after {delay} min of inactivity"),
+            Text::Body,
             p.muted,
-            RIGHT,
+            LEFT,
         );
-        self.c.fill(R(196, 59, w + 56, 1), p.line);
+        self.toggle_icon(X + w - 56, 495, self.o.auto);
+        self.top_action(
+            R(X + w - 154, 552, 154, 37),
+            NAV[3].1,
+            "Edit shortcuts",
+            Action::EditKeys,
+        );
+        if self.ui.note.is_empty() && !self.ui.failed.contains(&true) {
+            let value_width = [39, 47, 85][self.o.scene];
+            let r = R(X, 552, 126 + value_width, 37);
+            let style = format!("Screen style  ·  {}", MODES[self.o.scene]);
+            let hover = self.target(r, Action::ScreenSettings, style.clone(), true);
+            if hover {
+                self.c.round(r, 7, p.tint);
+            }
+            self.c.text(
+                R(X + 8, 552, 93, 37),
+                "Screen style",
+                Text::Body,
+                p.muted,
+                LEFT,
+            );
+            self.c.text(
+                R(X + 102, 552, value_width, 37),
+                MODES[self.o.scene],
+                Text::Control,
+                p.key_text,
+                LEFT,
+            );
+            self.c.text(
+                R(X + 102 + value_width, 552, 20, 37),
+                "\u{e76c}",
+                Text::Chevron,
+                p.muted,
+                CENTER,
+            );
+        }
+    }
+    fn settings(&mut self) {
+        let w = self.w;
+        let p = self.p;
+        let hints = [
+            "",
+            "Style and blur strength",
+            "Solid areas, click blocking and removal",
+            "Change the five global shortcuts",
+            "Choose when to cover idle screens",
+            "Windows Hello and task switching",
+            "Theme, layout and motion",
+            "Recent actions on this device",
+            "Tray behavior, credits and Quit",
+        ];
+        for (i, &(name, icon)) in NAV.iter().enumerate().skip(1) {
+            let y = 72 + (i as i32 - 1) * 60;
+            let r = R(X, y, w, 57);
+            let hover = self.target(r, Action::Page(i), format!("{name}. {}", hints[i]), true);
+            self.c.round(r, 8, if hover { p.tint } else { p.rail });
+            self.glyph(R(X + 8, y, 36, 57), icon, p.accent);
+            self.c.text(
+                R(X + 52, y + 6, w - 104, 23),
+                name,
+                Text::Label,
+                p.ink,
+                LEFT,
+            );
+            self.c.text(
+                R(X + 52, y + 27, w - 104, 22),
+                hints[i],
+                Text::Body,
+                p.muted,
+                LEFT,
+            );
+            self.c.text(
+                R(X + w - 40, y, 30, 57),
+                "\u{e76c}",
+                Text::Chevron,
+                p.muted,
+                CENTER,
+            );
+        }
+    }
+    fn show(&mut self) {
+        let p = self.p;
+        let w = self.w;
+        self.c.fill(R(0, 0, X + w + X + 1, HEIGHT + 1), p.paper);
+        if self.ui.page != 0 {
+            let index = self.ui.page == SETTINGS;
+            let (back, title) = if index {
+                (0, "Settings")
+            } else {
+                (SETTINGS, NAV[self.ui.page].0)
+            };
+            let label = if index {
+                "Back to Home"
+            } else {
+                "Back to Settings"
+            };
+            let r = R(X, 15, 38, 38);
+            if self.target(r, Action::Page(back), label.into(), true) {
+                self.c.round(r, 7, p.tint);
+            }
+            self.glyph(r, "\u{e72b}", p.ink);
+            self.c
+                .text(R(X + 50, 10, w - 162, 46), title, Text::Title, p.ink, LEFT);
+            if !index {
+                self.top_action(R(X + w - 92, 15, 92, 38), NAV[0].1, "Home", Action::Page(0));
+            }
+            self.line(64);
+        }
         let o = self.o;
         match self.ui.page {
             0 => self.home(),
+            SETTINGS => self.settings(),
             1 => {
                 self.sub(
                     R(X, 72, w, 28),
-                    "Choose what appears on every display when you use the screen shortcut.",
+                    "Choose what to show when you cover all your screens.",
                 );
                 self.choices(122, &MODES, o.scene, Action::Scene);
                 self.preview(R(X, 181, w, 169), o.scene);
@@ -621,7 +744,7 @@ impl View<'_> {
             2 => {
                 self.sub(
                     R(X, 72, w, 28),
-                    "Press the area shortcut, then drag over anything you want to hide.",
+                    "Drag a rectangle over anything you want to hide.",
                 );
                 self.quick(R(X, 110, w, 52), SELECT, "Draw an area");
                 self.quick(R(X, 166, w, 52), UNDO, "Remove last area");
@@ -662,24 +785,40 @@ impl View<'_> {
             3 => {
                 self.sub(
                     R(X, 72, w, 28),
-                    "Select a shortcut and press Ctrl or Alt with a letter or number. Esc cancels.",
+                    "Select a row, then press Ctrl or Alt with a letter or number.",
                 );
                 for (i, name) in SHORTCUTS.iter().enumerate() {
                     let y = 121 + i as i32 * 80;
-                    self.label(R(X, y, 320, 46), name);
                     let active = self.ui.recording == Some(i);
-                    let text = self.shortcut(i);
-                    self.button(
-                        R(X + w - 222, y, 222, 46),
-                        if active { "Press new keys…" } else { &text },
+                    let r = R(X, y - 4, w, 54);
+                    let chord = self.shortcut(i);
+                    let label = if active { "Press new keys…" } else { &chord };
+                    let hover = self.target(
+                        r,
                         Action::Bind(i),
-                        active,
+                        format!("Change {name} shortcut, {label}"),
+                        true,
                     );
+                    if hover || active {
+                        self.c.round(r, 8, self.p.tint);
+                    }
+                    self.label(R(X + 9, y, w - 260, 46), name);
+                    if active {
+                        self.c.text(
+                            R(X + w - 232, y, 220, 46),
+                            label,
+                            Text::Control,
+                            self.p.accent,
+                            RIGHT,
+                        );
+                    } else {
+                        self.keycaps(X + w - 11, y + 23, i, false, true);
+                    }
                     self.line(y + 62);
                 }
                 self.sub(
                     R(X, 522, w, 30),
-                    "If a shortcut is busy, choose a different combination.",
+                    "Esc cancels. If a shortcut is busy, choose another combination.",
                 );
             }
             4 => {
@@ -728,8 +867,8 @@ impl View<'_> {
                 );
                 self.toggle(
                     269,
-                    "Verify before quitting",
-                    "Ask Windows Hello before quitting or turning this off.",
+                    "Verify before closing",
+                    "Use Windows Hello to close, quit or turn this off.",
                     o.verify_exit,
                     Action::Verify,
                 );
@@ -757,7 +896,7 @@ impl View<'_> {
                 self.label(R(X, 211, w, 28), "Home layout");
                 self.choices(
                     254,
-                    &["Compact", "Panorama", "Minimal"],
+                    &["List", "Panorama", "Drape"],
                     o.layout,
                     Action::Layout,
                 );
@@ -772,7 +911,7 @@ impl View<'_> {
                 self.row(
                     453,
                     "Blur strength",
-                    "Change how much detail shows through frosted areas.",
+                    "Set how much detail a blurred area shows.",
                 );
                 self.button(
                     R(X + w - 151, 457, 151, 41),
@@ -796,12 +935,11 @@ impl View<'_> {
                 for (i, (time, event)) in self.ui.events.iter().enumerate() {
                     let y = 175 + i as i32 * 40;
                     self.c
-                        .text(R(X, y, 115, 33), time, 14, NORMAL, self.p.muted, LEFT);
+                        .text(R(X, y, 115, 33), time, Text::Key, self.p.muted, LEFT);
                     self.c.text(
                         R(X + 119, y, w - 120, 33),
                         event,
-                        15,
-                        NORMAL,
+                        Text::Body,
                         self.p.ink,
                         LEFT,
                     );
@@ -817,7 +955,10 @@ impl View<'_> {
                     Action::Tray,
                 );
                 self.line(180);
-                self.label(R(X, 212, w, 31), "Drape by N3moStudio");
+                self.label(
+                    R(X, 212, w, 31),
+                    concat!("Drape ", env!("CARGO_PKG_VERSION"), " by N3moStudio"),
+                );
                 self.sub(
                     R(X, 253, w, 27),
                     "Built in Rust for Windows. Settings stay on this device.",
@@ -827,6 +968,10 @@ impl View<'_> {
                     "Original ScreenVeil concept and application © 2026 SalmaGz.",
                 );
                 self.sub(R(X, 321, w, 27), "Drape is an independent implementation.");
+                self.sub(
+                    R(X, 355, w, 27),
+                    "Geist Sans and Mono by the Geist Project Authors.",
+                );
                 self.line(392);
                 self.row(
                     425,
@@ -851,8 +996,7 @@ impl View<'_> {
             self.c.text(
                 R(X + 6, y, w - 12, 34),
                 note,
-                13,
-                BOLD,
+                Text::Control,
                 self.p.accent,
                 CENTER,
             );

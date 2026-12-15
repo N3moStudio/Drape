@@ -18,6 +18,23 @@ use windows_sys::Win32::{
 
 use crate::controls::{pixels, Controls, HOVER};
 use windows_sys::Win32::Graphics::Dwm::*;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    CloseToTray,
+    Quit,
+    SetProtection(bool),
+}
+impl Request {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::CloseToTray => "Confirm it's you to close Drape.",
+            Self::Quit => "Confirm it's you to quit Drape.",
+            Self::SetProtection(true) => "Confirm it's you to enable Drape exit protection.",
+            Self::SetProtection(false) => "Confirm it's you to turn off Drape exit protection.",
+        }
+    }
+}
+type Prompt = fn(HWND, HWND, &'static str) -> std::io::Result<Receiver<Verification>>;
 pub struct App {
     controls: Controls,
     pub hwnd: HWND,
@@ -27,7 +44,8 @@ pub struct App {
     covers: Covers,
     picker: Option<Picker>,
     filter: TaskFilter,
-    pending: Option<(bool, Receiver<bool>)>,
+    pending: Option<(Request, Receiver<Verification>)>,
+    prompt: Prompt,
     prev: HWND,
     tray_ok: bool,
     reopen: bool,
@@ -37,6 +55,7 @@ pub struct App {
 impl App {
     pub fn new(hwnd: HWND, scale: f32) -> Self {
         let mut o = Options::load();
+        let protected = !cfg!(test) && o.initialize_protection(hello_available);
         let mut ui = Ui::default();
         let changed = o.register_keys(&mut ui.failed, |i, chord| register(hwnd, i, chord));
         let restart = unsafe { RegisterWindowMessageW(crate::wide("TaskbarCreated").as_ptr()) };
@@ -50,6 +69,7 @@ impl App {
             picker: None,
             filter: TaskFilter::default(),
             pending: None,
+            prompt: verify,
             prev: null_mut(),
             tray_ok: !cfg!(test) && tray(hwnd, true),
             reopen: false,
@@ -59,7 +79,9 @@ impl App {
         a.appearance();
         a.idle_timer();
         if changed {
-            a.note("Busy defaults were adjusted. See the new keys above.");
+            a.note("Some shortcuts changed. See the keys above.");
+        }
+        if protected || changed {
             a.persist();
         }
         a
@@ -147,7 +169,7 @@ impl App {
     }
     fn persist(&mut self) {
         if self.o.save().is_err() {
-            self.note("Could not save settings. Changes apply to this session only.");
+            self.note("Could not save. Changes last until you quit.");
         }
     }
     fn refresh(&mut self) {
@@ -167,7 +189,7 @@ impl App {
             self.prev = unsafe { GetForegroundWindow() };
         }
         if !self.covers.cover(&self.o, panic, self.ui.failed[ALL]) {
-            self.note("Could not cover all displays. Check your monitor setup.");
+            self.note("Check your monitors. Some screens are visible.");
         }
         self.log(if panic {
             "Panic cover activated"
@@ -256,41 +278,59 @@ impl App {
             _ => {}
         }
     }
-    fn protect(&mut self, quit: bool) {
+    fn protect(&mut self, request: Request) {
         if self.pending.is_some() {
             return;
         }
-        if quit && !self.o.verify_exit {
-            unsafe {
-                PostQuitMessage(0);
-            }
+        if !self.o.verify_exit && !matches!(request, Request::SetProtection(_)) {
+            self.complete(request);
             return;
         }
-        self.open();
-        self.pending = Some((quit, verify(self.hwnd, quit)));
+        self.ui.recording = None;
+        let owner = if let Some(cover) = self.covers.active_window() {
+            cover
+        } else {
+            if !cfg!(test) {
+                self.open();
+            }
+            self.hwnd
+        };
+        match (self.prompt)(self.hwnd, owner, request.reason()) {
+            Ok(rx) => self.pending = Some((request, rx)),
+            Err(_) => self.note("Windows Hello could not start. Drape is open."),
+        }
+    }
+    fn complete(&mut self, request: Request) {
+        match request {
+            Request::CloseToTray if self.tray_ok => self.hide(),
+            Request::CloseToTray => self.note("Tray unavailable. Drape stayed open."),
+            Request::Quit => unsafe {
+                PostQuitMessage(0);
+            },
+            Request::SetProtection(on) => {
+                self.o.verify_exit = on;
+                self.o.exit_configured = true;
+                self.persist();
+                self.refresh();
+            }
+        }
     }
     fn verified(&mut self) {
-        let Some((quit, rx)) = self.pending.as_ref() else {
+        let Some((request, rx)) = self.pending.as_ref() else {
             return;
         };
-        let quit = *quit;
-        let Ok(verified) = rx.try_recv() else {
-            return;
+        let request = *request;
+        let result = match rx.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Verification::Unavailable,
         };
         self.pending = None;
-        if verified {
-            if quit {
-                unsafe {
-                    PostQuitMessage(0);
-                }
-            } else {
-                self.o.verify_exit = !self.o.verify_exit;
-                self.persist();
-            }
-        } else {
-            self.note("Windows Hello was cancelled or unavailable. Nothing changed.");
+        match result {
+            Verification::Approved => self.complete(request),
+            Verification::Cancelled => self.note("Cancelled. Drape stayed open."),
+            Verification::Unavailable => self.note("Windows Hello unavailable. Nothing changed."),
         }
-        self.refresh();
     }
     fn act(&mut self, action: Action) {
         if self.pending.is_some() {
@@ -305,10 +345,10 @@ impl App {
             Action::Page(n) => {
                 self.ui.page = n;
                 self.ui.hover = None;
-                self.ui.focus = Some(action);
-                self.controls.focus(action);
-                if n > 1 {
-                    self.ui.release_preview();
+                self.ui.focus = None;
+                self.ui.release_preview();
+                unsafe {
+                    SetFocus(self.hwnd);
                 }
             }
             Action::Scene(n) => self.o.scene = n,
@@ -323,7 +363,7 @@ impl App {
             Action::Guard => self.o.guard_tabs = !self.o.guard_tabs,
             Action::Block => self.o.block_clicks = !self.o.block_clicks,
             Action::Hint => self.o.hint = !self.o.hint,
-            Action::Verify => self.protect(false),
+            Action::Verify => self.protect(Request::SetProtection(!self.o.verify_exit)),
             Action::Theme(n) => {
                 self.o.theme = n;
                 self.appearance();
@@ -339,7 +379,7 @@ impl App {
             }
             Action::Forget => self.ui.events.clear(),
             Action::Clear => self.remove(true),
-            Action::Quit => self.protect(true),
+            Action::Quit => self.protect(Request::Quit),
         }
         if self.o != old && action != Action::Run(SWITCH) {
             self.persist();
@@ -410,6 +450,8 @@ impl App {
                         self.act(a);
                     }
                 }
+                VK_ESCAPE if self.ui.page == SETTINGS => self.act(Action::Page(0)),
+                VK_ESCAPE if self.ui.page != 0 => self.act(Action::Page(SETTINGS)),
                 VK_ESCAPE => {
                     self.ui.focus = None;
                     self.repaint();
@@ -530,7 +572,7 @@ impl App {
                     self.all(true);
                 }
                 if self.covers.count() != 0 {
-                    self.note("Display layout changed. Check your covered areas.");
+                    self.note("Displays changed. Check your covered areas.");
                 }
             }
             WM_DPICHANGED => {
@@ -541,8 +583,9 @@ impl App {
             overlay::PICKED => self.picked(),
             overlay::RESTORE => self.restore(),
             overlay::CANCEL => self.cancel(),
-            OPEN => self.open(),
+            OPEN if self.pending.is_none() => self.open(),
             AUTH => self.verified(),
+            TRAY | OPEN if self.pending.is_some() => {}
             TRAY if l as u32 == WM_LBUTTONUP => self.open(),
             TRAY if l as u32 == WM_RBUTTONUP => {
                 match menu(self.hwnd, &self.o.keys, &self.ui.failed) {
@@ -552,13 +595,13 @@ impl App {
                     4 => self.remove(true),
                     5 => self.shortcut(ALL),
                     6 => self.shortcut(PANIC),
-                    7 => self.protect(true),
+                    7 => self.protect(Request::Quit),
                     8 => self.shortcut(SWITCH),
                     _ => {}
                 }
             }
-            WM_CLOSE if self.o.to_tray && self.tray_ok => self.hide(),
-            WM_CLOSE => self.protect(true),
+            WM_CLOSE if self.o.to_tray && self.tray_ok => self.protect(Request::CloseToTray),
+            WM_CLOSE => self.protect(Request::Quit),
             _ if msg == self.restart && msg != 0 => {
                 self.tray_ok = tray(self.hwnd, true);
                 if !self.tray_ok {
@@ -620,8 +663,14 @@ mod tests {
                 }
             };
             render(&mut a);
-            let button = GetDlgItem(hwnd, 4);
-            a.message(WM_COMMAND, 4, button as isize);
+            let id = 1 + a
+                .ui
+                .hits
+                .iter()
+                .position(|t| t.action == Action::EditKeys)
+                .unwrap() as i32;
+            let button = GetDlgItem(hwnd, id);
+            a.message(WM_COMMAND, id as usize, button as isize);
             assert_eq!(a.ui.page, 3);
             render(&mut a);
             a.act(Action::Bind(SELECT));
@@ -647,10 +696,73 @@ mod tests {
             assert!(!register(hwnd, 98, first));
             assert_eq!(Options::load().keys[SELECT], first);
             unbind(hwnd, 99);
-            for page in 0..9 {
+            for page in 0..=SETTINGS {
                 a.act(Action::Page(page));
                 render(&mut a);
             }
+            // Simulate the OS result, never a user's PIN or biometric input.
+            // A second close request and an empty wakeup cannot change the pending action.
+            a.o.verify_exit = true;
+            a.o.to_tray = true;
+            a.tray_ok = true;
+            a.prompt = |_, _, reason| {
+                assert_eq!(reason, "Confirm it's you to close Drape.");
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Verification::Cancelled).unwrap();
+                Ok(rx)
+            };
+            a.message(WM_CLOSE, 0, 0);
+            a.protect(Request::Quit);
+            assert_eq!(a.pending.as_ref().unwrap().0, Request::CloseToTray);
+            a.message(AUTH, 0, 0);
+            assert!(a.pending.is_none() && a.ui.note.contains("Cancelled"));
+            a.prompt = |_, _, _| Err(std::io::Error::other("Unavailable"));
+            a.message(WM_CLOSE, 0, 0);
+            assert!(a.pending.is_none() && a.ui.note.contains("could not start"));
+            a.prompt = |_, _, _| Ok(std::sync::mpsc::channel().1);
+            a.act(Action::Verify);
+            a.verified();
+            assert!(a.pending.is_none() && a.o.verify_exit);
+            a.tray_ok = false;
+            a.message(WM_CLOSE, 0, 0);
+            assert_eq!(a.pending.as_ref().unwrap().0, Request::Quit);
+            a.verified();
+            a.tray_ok = true;
+            a.o.to_tray = false;
+            a.message(WM_CLOSE, 0, 0);
+            assert_eq!(a.pending.as_ref().unwrap().0, Request::Quit);
+            a.verified();
+            a.o.to_tray = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            a.pending = Some((Request::CloseToTray, rx));
+            a.verified();
+            assert!(a.pending.is_some());
+            a.ui.recording = Some(SELECT);
+            tx.send(Verification::Approved).unwrap();
+            a.verified();
+            assert!(a.pending.is_none() && a.ui.recording.is_none());
+            let mut event = MSG::default();
+            assert_eq!(
+                PeekMessageW(&mut event, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE),
+                0
+            );
+            a.prompt = |_, _, reason| {
+                assert_eq!(reason, "Confirm it's you to quit Drape.");
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Verification::Approved).unwrap();
+                Ok(rx)
+            };
+            a.act(Action::Quit);
+            assert_eq!(
+                PeekMessageW(&mut event, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE),
+                0
+            );
+            a.verified();
+            assert_ne!(
+                PeekMessageW(&mut event, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE),
+                0
+            );
+            a.tray_ok = false;
             drop(a);
             DestroyWindow(hwnd);
             std::fs::remove_file(crate::config::path().unwrap()).unwrap();

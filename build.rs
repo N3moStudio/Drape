@@ -44,6 +44,9 @@ fn icon() -> Vec<u8> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/fonts/OFL.txt");
+    let license =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets/fonts/OFL.txt");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let path = out.join("drape.ico");
     fs::write(&path, icon()).unwrap();
@@ -51,8 +54,9 @@ fn main() {
     fs::write(
         &rc,
         format!(
-            "1 ICON \"{}\"",
-            path.display().to_string().replace('\\', "/")
+            "1 ICON \"{}\"\nGEIST_LICENSE RCDATA \"{}\"\n",
+            path.display().to_string().replace('\\', "/"),
+            license.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
